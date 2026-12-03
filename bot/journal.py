@@ -19,15 +19,42 @@ COLUMNS = ["id", "opened_utc", "dir", "entry", "stop", "tps", "risk",
            "conviction", "posture", "status", "hit", "closed_utc", "bars", "result_r", "best_r"]
 OPEN = "open"
 
+# Which columns hold words and which hold numbers. This has to be declared rather than
+# inferred, because of a failure that cost a whole trading day:
+#
+#   A freshly opened row leaves `hit` and `closed_utc` empty. read_csv sees a column of
+#   nothing but blanks and types it float64. Later, resolve() tries to write "1" into
+#   `hit` to record that the first target was reached, and pandas 2.x refuses to put a
+#   string in a float column — "Invalid value '' for dtype 'float64'". The whole journal
+#   update is abandoned, so the position never advances: bars stays 0, best_r stays 0.0,
+#   status stays open forever.
+#
+#   It could not show up until there was a signal to resolve. The first signal in 527
+#   runs produced the first crash, on every run thereafter.
+TEXT_COLS = ("id", "opened_utc", "dir", "tps", "posture", "status", "hit", "closed_utc")
+NUM_COLS = ("entry", "stop", "risk", "conviction", "bars", "result_r", "best_r")
+
 
 def load(path: str) -> pd.DataFrame:
     if os.path.exists(path):
         try:
-            df = pd.read_csv(path)
+            # dtype=str + keep_default_na=False: every cell arrives as text, so no
+            # column is ever silently typed from blanks alone. Numbers are converted
+            # back deliberately below.
+            df = pd.read_csv(path, dtype=str, keep_default_na=False)
             for c in COLUMNS:
                 if c not in df.columns:
-                    df[c] = None
-            return df[COLUMNS]
+                    df[c] = ""
+            df = df[COLUMNS]
+            for c in TEXT_COLS:
+                df[c] = df[c].fillna("").astype(object)
+            for c in NUM_COLS:
+                df[c] = pd.to_numeric(df[c], errors="coerce")
+            # bars and best_r are counters, so a blank means zero, not unknown.
+            # result_r stays NaN when blank, because "no result yet" is not a result.
+            for c in ("bars", "best_r"):
+                df[c] = df[c].fillna(0.0)
+            return df
         except Exception as e:  # noqa
             print(f"[journal] could not read {path}: {e}")
     return pd.DataFrame(columns=COLUMNS)
@@ -60,6 +87,17 @@ def append_signal(df: pd.DataFrame, sig, now: datetime | None = None) -> tuple[p
     return pd.concat([df, pd.DataFrame([row])], ignore_index=True), True
 
 
+def _num(v, default: float = 0.0) -> float:
+    """A number from a cell that may be blank, NaN or text. `float(x or 0.0)` is not
+    enough: NaN is truthy, so it survives the `or` and then poisons every comparison
+    it touches, silently freezing a counter instead of raising."""
+    try:
+        f = float(v)
+    except (TypeError, ValueError):
+        return default
+    return default if f != f else f          # f != f is only true for NaN
+
+
 def resolve(df: pd.DataFrame, candles: pd.DataFrame, cost_r: float = 0.05) -> tuple[pd.DataFrame, list]:
     """Walk open entries forward through candles that printed after they opened."""
     if df.empty or candles is None or candles.empty:
@@ -82,7 +120,7 @@ def resolve(df: pd.DataFrame, candles: pd.DataFrame, cost_r: float = 0.05) -> tu
         if not tps:
             continue
         hit = [int(h) for h in str(row.get("hit") or "").split("|") if h.strip().isdigit()]
-        best = float(row.get("best_r") or 0.0)
+        best = _num(row.get("best_r"))        # NaN is falsy-looking but passes `or`
         status, closed_at = OPEN, None
 
         for _, bar in later.iterrows():
@@ -102,7 +140,10 @@ def resolve(df: pd.DataFrame, candles: pd.DataFrame, cost_r: float = 0.05) -> tu
 
         df.at[i, "hit"] = "|".join(str(h) for h in sorted(hit))
         df.at[i, "best_r"] = round(best, 2)
-        df.at[i, "bars"] = int(row.get("bars") or 0) + len(later)
+        # `later` is every candle since the row opened, recounted from scratch on each
+        # run, so this is an assignment and not an increment. Adding it each time made
+        # bars grow quadratically — 38, then 77, then 117 — for one afternoon's trade.
+        df.at[i, "bars"] = len(later)
         if status != OPEN:
             df.at[i, "status"] = status
             df.at[i, "closed_utc"] = str(closed_at)
