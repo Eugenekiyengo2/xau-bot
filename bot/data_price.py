@@ -30,9 +30,15 @@ CACHE_DIR = os.getenv("TF_CACHE_DIR", "tfcache")
 CACHE_TTL_MIN = {"1W": 1440, "1D": 60, "4H": 60, "30m": 25, "15m": 12, "3m": 4}
 
 
+# Bumped whenever cached candles become wrong rather than merely stale. v2 retires
+# every file written before the timezone fix: those carry UTC+11 timestamps, and the
+# weekly frame's TTL is 24h, so without this the bug would outlive the fix by a day.
+CACHE_VERSION = "v2"
+
+
 def _cache_file(symbol: str, tf: str) -> str:
     tag = symbol.replace("/", "").replace(" ", "").upper()
-    return os.path.join(CACHE_DIR, f"{tag}_{tf}.csv")
+    return os.path.join(CACHE_DIR, f"{tag}_{tf}_{CACHE_VERSION}.csv")
 
 
 def _from_cache(symbol: str, tf: str):
@@ -94,6 +100,17 @@ def fetch_ohlcv(tf: str, cfg) -> pd.DataFrame | None:
         "order": "ASC",
         "apikey": cfg.TWELVEDATA_API_KEY,
         "format": "JSON",
+        # WITHOUT THIS, EVERY TIME-OF-DAY DECISION IN THE BOT IS WRONG.
+        # Twelve Data defaults to the exchange's local timezone, which for these
+        # symbols was resolving to UTC+11. The candles were fine; their labels were
+        # eleven hours ahead. So at 07:00 UTC the engine read the last bar as 18:00,
+        # in_killzone() compared 18 against 7-17 and refused, and sessions.py sliced
+        # the "Asian range" out of the wrong candles. Measured across 440 production
+        # observations: 204 confirmed setups were rejected by the clock alone.
+        # Asking for UTC explicitly also immunises this against the exchange zone
+        # shifting an hour at a DST boundary, which would move the window again
+        # with nothing in the logs to say why.
+        "timezone": "UTC",
     }
     rows = None
     for attempt in range(3):
