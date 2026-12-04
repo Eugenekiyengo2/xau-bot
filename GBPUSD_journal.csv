@@ -1,2 +1,2 @@
 id,opened_utc,dir,entry,stop,tps,risk,conviction,posture,status,hit,closed_utc,bars,result_r,best_r
-20261204T1631-SHORT-1.3,2026-12-04T16:31:10+00:00,SHORT,1.3,1.3,1.3|1.3|1.3|1.3|1.29|1.29,0.0,39,DISTRIBUTION,open,,,0,,0.0
+20261204T1631-SHORT-1.3,2026-12-04T16:31:10+00:00,SHORT,1.3,1.3,1.3|1.3|1.3|1.3|1.29|1.29,0.0,39,DISTRIBUTION,open,1|2|3|4,,3,,0.0
